@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.3.2
+
+- Perf: batch simultaneous DPS writes (scenes, Speed Up from off, reconnect flush) into a single Tuya packet (`multiple: true`) and reduce switch latency from 250 ms to 50 ms while keeping a 200 ms coalesce window for speed steps
+- Perf: disable `tuyapi`'s `issueRefreshOnConnect` (which sent `DP_REFRESH` for smart-plug DPs `[4,5,6,18,19,20]`) and skip redundant writes for already-synced DPs to avoid unnecessary 5 s status timeouts
+- Perf: batch Homebridge platform register/update/unregister calls
+- Fix: suppress contradicting Tuya echoes while writes are pending or queued (eliminates HomeKit tile flicker during debounce and reconnect)
+- Fix: prevent slow-failing writes from re-queuing stale values over newer commands, and cancel pending speed writes when turning the fan off
+- Fix: close the socket if Homebridge shuts down during an in-flight `connect()`, keep a no-op error listener on teardown, and avoid repeating `Wrong local key` error logs on every retry
+- Fix: validate fan config (including 16-character local key length) before instantiating `TuyAPI`, clean cached accessories when `devices` is empty, update `displayName` on rename, coerce Light `On` to boolean, deduplicate momentary tile reset timers, and guard speed clamping against `NaN`
+
 ## 2.3.1
 
 - README: screenshots now load on npmjs.com (absolute URLs, the images are no longer shipped in the package), and a Development section explains how to run a local Homebridge
