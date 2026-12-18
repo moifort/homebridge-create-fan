@@ -172,10 +172,12 @@ describe('TuyaConnection', () => {
     connection.dispose();
   });
 
-  it('reports a wrong key as an error', () => {
+  it('reports a wrong key as an error once and avoids spamming subsequent retries', () => {
     const { connection, lines } = setup();
     connection.handleError(new Error('HMAC mismatch(keys): expected aa, was bb.'));
-    assert.ok(lines.some(line => line.level === 'error' && line.message.includes('Wrong local key')));
+    connection.handleError(new Error('HMAC mismatch(keys): expected aa, was bb.'));
+    assert.equal(lines.filter(line => line.level === 'error' && line.message.includes('Wrong local key')).length, 1);
+    assert.equal(lines.filter(line => line.level === 'debug' && line.message.includes('Wrong local key')).length, 1);
     connection.dispose();
   });
 
@@ -187,5 +189,40 @@ describe('TuyaConnection', () => {
     assert.equal(connection.isReconnectScheduled, false);
     await connection.connect();
     assert.equal(device.connectCalls, 1);
+  });
+
+  it('dispose() during an in-flight connect() closes the socket once it resolves', async () => {
+    let finishConnect!: () => void;
+    let disconnectCalls = 0;
+    const device: ConnectableDevice & { open: boolean } = {
+      open: false,
+      connect() {
+        return new Promise<boolean>(resolve => {
+          finishConnect = () => {
+            this.open = true;
+            resolve(true);
+          };
+        });
+      },
+      disconnect() {
+        disconnectCalls += 1;
+        this.open = false;
+      },
+      isConnected() {
+        return this.open;
+      },
+    };
+    const { logger } = createLogger();
+    const connection = new TuyaConnection(device, logger, { name: 'Fan' });
+
+    const pending = connection.connect();
+    connection.dispose();
+    finishConnect();
+    await pending;
+
+    assert.equal(device.open, false);
+    assert.equal(disconnectCalls, 1);
+    assert.equal(connection.isConnected, false);
+    assert.equal(connection.isReconnectScheduled, false);
   });
 });

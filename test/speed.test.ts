@@ -23,10 +23,12 @@ describe('speed conversion', () => {
     assert.equal(stepToPercent(FAN_SPEED_MAX), 100);
   });
 
-  it('clamps out-of-range values', () => {
+  it('clamps out-of-range and non-numeric values', () => {
     assert.equal(percentToStep(1), FAN_SPEED_MIN);
     assert.equal(percentToStep(150), FAN_SPEED_MAX);
+    assert.equal(percentToStep(Number.NaN), FAN_SPEED_MIN);
     assert.equal(stepToPercent(0), stepToPercent(FAN_SPEED_MIN));
     assert.equal(stepToPercent(9), 100);
+    assert.equal(stepToPercent(Number.NaN), stepToPercent(FAN_SPEED_MIN));
   });
 });

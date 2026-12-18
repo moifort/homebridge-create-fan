@@ -4,10 +4,9 @@ import type TuyaDevice from 'tuyapi';
 import TuyAPI from 'tuyapi';
 import { TuyaConnection } from './connection.js';
 import { DEFAULT_PROTOCOL_VERSION } from './config.js';
-import { type DpsPrimitive, isEchoExpired, type RecentWrite, shouldIgnoreEcho } from './echo.js';
-import { FAN_SPEED_MAX, FAN_SPEED_MIN, percentToStep, SPEED_STEP_PERCENT, stepToPercent } from './speed.js';
+import { clampStep, FAN_SPEED_MAX, FAN_SPEED_MIN, percentToStep, SPEED_STEP_PERCENT, stepToPercent } from './speed.js';
+import { DpsWriteQueue, SPEED_WRITE_DEBOUNCE_MS, SWITCH_WRITE_DEBOUNCE_MS } from './write-queue.js';
 
-const WRITE_DEBOUNCE_MS = 250;
 const TOGGLE_RESET_MS = 500;
 // Persisting the accessory cache rewrites the whole cachedAccessories file:
 // batch the bursts of state changes (slider drags, toggles…).
@@ -38,19 +37,15 @@ export class FanAccessory {
   private readonly fanSpeedDownService?: Service;
   private readonly Characteristic: typeof Characteristic;
   private readonly log: Logging;
+  private readonly logPrefix: string;
   private readonly tuyaDevice: TuyaDevice;
   private readonly connection: TuyaConnection;
+  private readonly writeQueue: DpsWriteQueue;
+  private readonly syncedDps = new Set<number>();
+  private readonly tileResetTimers = new Map<string, NodeJS.Timeout>();
   private fanState: { Active: 0 | 1; RotationSpeed: number; RotationDirection: 0 | 1 };
   private lightState: { On: boolean };
-  private readonly pendingWrites = new Map<number, { value: DpsPrimitive; timer: NodeJS.Timeout }>();
-  private readonly recentWrites = new Map<number, RecentWrite>();
-  private readonly tileResetTimers = new Set<NodeJS.Timeout>();
   private persistTimer?: NodeJS.Timeout;
-  // Latest desired value per dps that could not be sent because the socket was
-  // down. Flushed once the device reconnects. Calling tuyaDevice.set() while
-  // disconnected makes tuyapi auto-connect *outside* our backoff, which feeds
-  // the reconnect war and produces 'Timeout waiting for status response'.
-  private readonly queuedWrites = new Map<number, DpsPrimitive>();
 
   constructor(
     private readonly platform: HomebridgeCreateCeilingFan,
@@ -58,18 +53,21 @@ export class FanAccessory {
   ) {
     this.Characteristic = this.platform.Characteristic;
     this.log = this.platform.log;
+    this.logPrefix = `${accessory.displayName}:`;
 
-    // Restore last known state from Homebridge persistent context (survives restarts)
+    // Restore and sanitise last known state from Homebridge persistent context (survives restarts)
+    const savedFan = accessory.context.fanState;
+    const savedSpeed = savedFan?.RotationSpeed;
     this.fanState = {
-      Active: accessory.context.fanState?.Active ?? 0,
-      RotationSpeed: accessory.context.fanState?.RotationSpeed ?? 3,
-      RotationDirection: accessory.context.fanState?.RotationDirection ?? 0,
+      Active: savedFan?.Active === 1 ? 1 : 0,
+      RotationSpeed: typeof savedSpeed === 'number' && Number.isFinite(savedSpeed) ? clampStep(savedSpeed) : 3,
+      RotationDirection: savedFan?.RotationDirection === 1 ? 1 : 0,
     };
     this.lightState = {
-      On: accessory.context.lightState?.On ?? false,
+      On: accessory.context.lightState?.On === true,
     };
 
-    this.log.info(`${accessory.displayName}:`, 'Init...');
+    this.log.info(this.logPrefix, 'Init...');
 
     // Information
     this.accessory.getService(this.platform.Service.AccessoryInformation)!
@@ -147,14 +145,25 @@ export class FanAccessory {
       key: accessory.context.device.key,
       ip: accessory.context.device.ip,
       version: String(accessory.context.device.version ?? DEFAULT_PROTOCOL_VERSION),
-      issueRefreshOnConnect: true,
+      // issueGetOnConnect fetches all DPs (20, 60, 62, 63) via DP_QUERY(_NEW).
+      // issueRefreshOnConnect requests smart-plug DPs [4,5,6,18,19,20], which causes
+      // unnecessary errors and queue contention on ceiling fans.
+      issueGetOnConnect: true,
+      issueRefreshOnConnect: false,
+    });
+    this.writeQueue = new DpsWriteQueue(this.tuyaDevice, this.log, {
+      name: accessory.displayName,
+      isConnected: () => this.connection.isConnected && this.tuyaDevice.isConnected(),
     });
     this.connection = new TuyaConnection(this.tuyaDevice, this.log, {
       name: accessory.displayName,
-      onConnected: () => this.flushQueuedWrites(),
+      onConnected: () => this.writeQueue.flushQueued(),
     });
     this.tuyaDevice.on('connected', () => this.connection.handleConnected());
-    this.tuyaDevice.on('disconnected', () => this.connection.handleDisconnected());
+    this.tuyaDevice.on('disconnected', () => {
+      this.syncedDps.clear();
+      this.connection.handleDisconnected();
+    });
     this.tuyaDevice.on('error', (error: unknown) => this.connection.handleError(error));
     this.tuyaDevice.on('data', data => this.applyDps(data?.dps));
     this.tuyaDevice.on('dp-refresh', data => this.applyDps(data?.dps));
@@ -163,12 +172,14 @@ export class FanAccessory {
 
   /** Stops every timer and closes the Tuya socket. Called on Homebridge shutdown. */
   dispose() {
+    this.writeQueue.dispose();
     this.connection.dispose();
-    for (const { timer } of this.pendingWrites.values()) {
-      clearTimeout(timer);
-    }
-    this.pendingWrites.clear();
-    for (const timer of this.tileResetTimers) {
+    this.tuyaDevice.removeAllListeners();
+    // Keep a no-op error listener so late async socket errors during teardown
+    // cannot trigger an unhandled EventEmitter 'error' crash in Node.js.
+    this.tuyaDevice.on('error', () => {});
+    this.syncedDps.clear();
+    for (const timer of this.tileResetTimers.values()) {
       clearTimeout(timer);
     }
     this.tileResetTimers.clear();
@@ -212,66 +223,22 @@ export class FanAccessory {
     }
   }
 
-  private resetTileLater(reset: () => void) {
+  private resetTileLater(key: string, reset: () => void) {
+    const existing = this.tileResetTimers.get(key);
+    if (existing) {
+      clearTimeout(existing);
+    }
     const timer = setTimeout(() => {
-      this.tileResetTimers.delete(timer);
+      this.tileResetTimers.delete(key);
       reset();
     }, TOGGLE_RESET_MS);
-    this.tileResetTimers.add(timer);
+    this.tileResetTimers.set(key, timer);
   }
 
-  private scheduleCommand(dps: number, value: DpsPrimitive) {
-    const existing = this.pendingWrites.get(dps);
-    if (existing) {
-      clearTimeout(existing.timer);
-    }
-    const timer = setTimeout(() => {
-      this.pendingWrites.delete(dps);
-      if (!this.connection.isConnected) {
-        // Don't let tuyapi auto-connect outside our backoff. Keep the latest
-        // desired value and flush it once 'connected' fires. HomeKit already
-        // shows the optimistic state from the onSet handler.
-        this.queuedWrites.set(dps, value);
-        this.log.debug(`${this.accessory.displayName}:`, `queued dps ${dps}=${value} until reconnect`);
-        return;
-      }
-      this.sendCommand(dps, value);
-    }, WRITE_DEBOUNCE_MS);
-    this.pendingWrites.set(dps, { value, timer });
-  }
-
-  private sendCommand(dps: number, value: DpsPrimitive) {
-    this.recentWrites.set(dps, { value, at: Date.now() });
-    this.log.debug(`${this.accessory.displayName}:`, `sendCommand(${dps}, ${value})`);
-    this.tuyaDevice.set({ dps, set: value }).catch(err => {
-      // The socket dropped between the connection check and the write. Re-queue
-      // so the value is flushed on the next reconnect instead of being lost.
-      if (!this.connection.isConnected) {
-        this.queuedWrites.set(dps, value);
-      }
-      this.log.warn(`${this.accessory.displayName}:`, `set dps ${dps} failed -> ${err}`);
-    });
-  }
-
-  private flushQueuedWrites() {
-    if (this.queuedWrites.size === 0) {
-      return;
-    }
-    const queued = [...this.queuedWrites];
-    this.queuedWrites.clear();
-    this.log.debug(`${this.accessory.displayName}:`, `flushing ${queued.length} queued write(s)`);
-    for (const [dps, value] of queued) {
-      this.sendCommand(dps, value);
-    }
-  }
-
-  private shouldIgnoreEcho(dps: number, incoming: DpsPrimitive): boolean {
-    const now = Date.now();
-    const recent = this.recentWrites.get(dps);
-    if (recent && isEchoExpired(recent, now)) {
-      this.recentWrites.delete(dps);
-    }
-    return shouldIgnoreEcho(this.recentWrites.get(dps), incoming, now);
+  private isDpsSynced(dps: number): boolean {
+    return this.connection.isConnected
+      && this.syncedDps.has(dps)
+      && !this.writeQueue.hasPendingOrQueued(dps);
   }
 
   private persistState() {
@@ -299,41 +266,50 @@ export class FanAccessory {
     let changed = false;
 
     const lightDps = dps[String(DPS_LIGHT)];
-    if (typeof lightDps === 'boolean' && !this.shouldIgnoreEcho(DPS_LIGHT, lightDps) && lightDps !== this.lightState.On) {
-      this.lightState.On = lightDps;
-      this.lightService?.updateCharacteristic(this.Characteristic.On, lightDps);
-      changed = true;
-      this.log.debug(`${this.accessory.displayName}:`, `Tuya -> light ${lightDps ? 'ON' : 'OFF'}`);
+    if (typeof lightDps === 'boolean' && !this.writeQueue.shouldIgnoreEcho(DPS_LIGHT, lightDps)) {
+      this.syncedDps.add(DPS_LIGHT);
+      if (lightDps !== this.lightState.On) {
+        this.lightState.On = lightDps;
+        this.lightService?.updateCharacteristic(this.Characteristic.On, lightDps);
+        changed = true;
+        this.log.debug(this.logPrefix, `Tuya -> light ${lightDps ? 'ON' : 'OFF'}`);
+      }
     }
 
     const fanDps = dps[String(DPS_FAN)];
-    if (typeof fanDps === 'boolean' && !this.shouldIgnoreEcho(DPS_FAN, fanDps)) {
+    if (typeof fanDps === 'boolean' && !this.writeQueue.shouldIgnoreEcho(DPS_FAN, fanDps)) {
+      this.syncedDps.add(DPS_FAN);
       const nextActive: 0 | 1 = fanDps ? 1 : 0;
       if (nextActive !== this.fanState.Active) {
         this.fanState.Active = nextActive;
         this.fanService.updateCharacteristic(this.Characteristic.Active, nextActive);
         changed = true;
-        this.log.debug(`${this.accessory.displayName}:`, `Tuya -> fan ${nextActive === 1 ? 'ACTIVE' : 'INACTIVE'}`);
+        this.log.debug(this.logPrefix, `Tuya -> fan ${nextActive === 1 ? 'ACTIVE' : 'INACTIVE'}`);
       }
     }
 
     const speedDps = dps[String(DPS_FAN_SPEED)];
-    if (typeof speedDps === 'number' && speedDps >= FAN_SPEED_MIN && speedDps <= FAN_SPEED_MAX
-        && !this.shouldIgnoreEcho(DPS_FAN_SPEED, speedDps) && speedDps !== this.fanState.RotationSpeed) {
-      this.fanState.RotationSpeed = speedDps;
-      this.fanService.updateCharacteristic(this.Characteristic.RotationSpeed, stepToPercent(speedDps));
-      changed = true;
-      this.log.debug(`${this.accessory.displayName}:`, `Tuya -> fan speed ${speedDps}/${FAN_SPEED_MAX}`);
+    if (typeof speedDps === 'number' && Number.isInteger(speedDps)
+        && speedDps >= FAN_SPEED_MIN && speedDps <= FAN_SPEED_MAX
+        && !this.writeQueue.shouldIgnoreEcho(DPS_FAN_SPEED, speedDps)) {
+      this.syncedDps.add(DPS_FAN_SPEED);
+      if (speedDps !== this.fanState.RotationSpeed) {
+        this.fanState.RotationSpeed = speedDps;
+        this.fanService.updateCharacteristic(this.Characteristic.RotationSpeed, stepToPercent(speedDps));
+        changed = true;
+        this.log.debug(this.logPrefix, `Tuya -> fan speed ${speedDps}/${FAN_SPEED_MAX}`);
+      }
     }
 
     const directionDps = dps[String(DPS_FAN_DIRECTION)];
-    if (isFanDirectionDps(directionDps) && !this.shouldIgnoreEcho(DPS_FAN_DIRECTION, directionDps)) {
+    if (isFanDirectionDps(directionDps) && !this.writeQueue.shouldIgnoreEcho(DPS_FAN_DIRECTION, directionDps)) {
+      this.syncedDps.add(DPS_FAN_DIRECTION);
       const nextDirection: 0 | 1 = directionDps === FAN_DIRECTION_FORWARD ? 0 : 1;
       if (nextDirection !== this.fanState.RotationDirection) {
         this.fanState.RotationDirection = nextDirection;
         this.fanService.updateCharacteristic(this.Characteristic.RotationDirection, nextDirection);
         changed = true;
-        this.log.debug(`${this.accessory.displayName}:`, `Tuya -> fan direction ${directionDps}`);
+        this.log.debug(this.logPrefix, `Tuya -> fan direction ${directionDps}`);
       }
     }
 
@@ -351,55 +327,58 @@ export class FanAccessory {
     const next: 0 | 1 = this.fanState.Active === 1 ? 0 : 1;
     this.fanState.Active = next;
     this.persistState();
-    this.scheduleCommand(DPS_FAN, next === 1);
+    if (next === 0) {
+      this.writeQueue.cancel(DPS_FAN_SPEED);
+    }
+    this.writeQueue.schedule(DPS_FAN, next === 1, SWITCH_WRITE_DEBOUNCE_MS);
     this.fanService.updateCharacteristic(this.Characteristic.Active, next);
-    this.log.debug(`${this.accessory.displayName}:`, `onFanToggle() => ${next === 1 ? 'ACTIVE' : 'INACTIVE'}`);
-    this.resetTileLater(() => this.fanToggleService?.updateCharacteristic(this.Characteristic.Active, 0));
+    this.log.debug(this.logPrefix, `onFanToggle() => ${next === 1 ? 'ACTIVE' : 'INACTIVE'}`);
+    this.resetTileLater(FAN_TOGGLE_SUBTYPE, () => this.fanToggleService?.updateCharacteristic(this.Characteristic.Active, 0));
   }
 
   private onLightToggle() {
     const next = !this.lightState.On;
     this.lightState.On = next;
     this.persistState();
-    this.scheduleCommand(DPS_LIGHT, next);
+    this.writeQueue.schedule(DPS_LIGHT, next, SWITCH_WRITE_DEBOUNCE_MS);
     this.lightService?.updateCharacteristic(this.Characteristic.On, next);
-    this.log.debug(`${this.accessory.displayName}:`, `onLightToggle() => ${next ? 'ON' : 'OFF'}`);
-    this.resetTileLater(() => this.lightToggleService?.updateCharacteristic(this.Characteristic.On, false));
+    this.log.debug(this.logPrefix, `onLightToggle() => ${next ? 'ON' : 'OFF'}`);
+    this.resetTileLater(LIGHT_TOGGLE_SUBTYPE, () => this.lightToggleService?.updateCharacteristic(this.Characteristic.On, false));
   }
 
   private onSpeedUp() {
     try {
       if (this.fanState.Active === 0) {
-        // Fan OFF -> turn it ON at step 1
+        // Fan OFF -> turn it ON at step 1 (sent in a single batched packet)
         this.fanState.Active = 1;
         this.fanState.RotationSpeed = FAN_SPEED_MIN;
         this.persistState();
-        this.scheduleCommand(DPS_FAN, true);
-        this.scheduleCommand(DPS_FAN_SPEED, FAN_SPEED_MIN);
+        this.writeQueue.schedule(DPS_FAN, true, SPEED_WRITE_DEBOUNCE_MS);
+        this.writeQueue.schedule(DPS_FAN_SPEED, FAN_SPEED_MIN, SPEED_WRITE_DEBOUNCE_MS);
         this.fanService.updateCharacteristic(this.Characteristic.Active, 1);
         this.fanService.updateCharacteristic(this.Characteristic.RotationSpeed, stepToPercent(FAN_SPEED_MIN));
-        this.log.debug(`${this.accessory.displayName}:`, `onSpeedUp() => fan ON at step ${FAN_SPEED_MIN}/${FAN_SPEED_MAX}`);
+        this.log.debug(this.logPrefix, `onSpeedUp() => fan ON at step ${FAN_SPEED_MIN}/${FAN_SPEED_MAX}`);
         return;
       }
       if (this.fanState.RotationSpeed >= FAN_SPEED_MAX) {
-        this.log.debug(`${this.accessory.displayName}:`, 'onSpeedUp() already at max');
+        this.log.debug(this.logPrefix, 'onSpeedUp() already at max');
         return;
       }
       const step = this.fanState.RotationSpeed + 1;
       this.fanState.RotationSpeed = step;
       this.persistState();
-      this.scheduleCommand(DPS_FAN_SPEED, step);
+      this.writeQueue.schedule(DPS_FAN_SPEED, step, SPEED_WRITE_DEBOUNCE_MS);
       this.fanService.updateCharacteristic(this.Characteristic.RotationSpeed, stepToPercent(step));
-      this.log.debug(`${this.accessory.displayName}:`, `onSpeedUp() => step ${step}/${FAN_SPEED_MAX}`);
+      this.log.debug(this.logPrefix, `onSpeedUp() => step ${step}/${FAN_SPEED_MAX}`);
     } finally {
-      this.resetTileLater(() => this.fanSpeedUpService?.updateCharacteristic(this.Characteristic.Active, 0));
+      this.resetTileLater(FAN_SPEED_UP_SUBTYPE, () => this.fanSpeedUpService?.updateCharacteristic(this.Characteristic.Active, 0));
     }
   }
 
   private onSpeedDown() {
     try {
       if (this.fanState.Active === 0) {
-        this.log.debug(`${this.accessory.displayName}:`, 'onSpeedDown() fan off, no-op');
+        this.log.debug(this.logPrefix, 'onSpeedDown() fan off, no-op');
         return;
       }
       if (this.fanState.RotationSpeed <= FAN_SPEED_MIN) {
@@ -407,86 +386,97 @@ export class FanAccessory {
         // Keep RotationSpeed at FAN_SPEED_MIN so the next Speed Up resumes at step 1.
         this.fanState.Active = 0;
         this.persistState();
-        this.scheduleCommand(DPS_FAN, false);
+        this.writeQueue.cancel(DPS_FAN_SPEED);
+        this.writeQueue.schedule(DPS_FAN, false, SWITCH_WRITE_DEBOUNCE_MS);
         this.fanService.updateCharacteristic(this.Characteristic.Active, 0);
-        this.log.debug(`${this.accessory.displayName}:`, 'onSpeedDown() at min => fan OFF');
+        this.log.debug(this.logPrefix, 'onSpeedDown() at min => fan OFF');
         return;
       }
       const step = this.fanState.RotationSpeed - 1;
       this.fanState.RotationSpeed = step;
       this.persistState();
-      this.scheduleCommand(DPS_FAN_SPEED, step);
+      this.writeQueue.schedule(DPS_FAN_SPEED, step, SPEED_WRITE_DEBOUNCE_MS);
       this.fanService.updateCharacteristic(this.Characteristic.RotationSpeed, stepToPercent(step));
-      this.log.debug(`${this.accessory.displayName}:`, `onSpeedDown() => step ${step}/${FAN_SPEED_MAX}`);
+      this.log.debug(this.logPrefix, `onSpeedDown() => step ${step}/${FAN_SPEED_MAX}`);
     } finally {
-      this.resetTileLater(() => this.fanSpeedDownService?.updateCharacteristic(this.Characteristic.Active, 0));
+      this.resetTileLater(FAN_SPEED_DOWN_SUBTYPE, () => this.fanSpeedDownService?.updateCharacteristic(this.Characteristic.Active, 0));
     }
   }
 
   getFanActivity() {
-    this.log.debug(`${this.accessory.displayName}:`, `getFanActivity() => ${this.fanState.Active === 0 ? 'INACTIVE' : 'ACTIVE'}`);
+    this.log.debug(this.logPrefix, `getFanActivity() => ${this.fanState.Active === 0 ? 'INACTIVE' : 'ACTIVE'}`);
     return this.fanState.Active;
   }
 
   setFanActivity(value: CharacteristicValue) {
     const next: 0 | 1 = value === this.Characteristic.Active.ACTIVE ? 1 : 0;
+    if (next === this.fanState.Active && this.isDpsSynced(DPS_FAN)) {
+      return;
+    }
     this.fanState.Active = next;
     this.persistState();
-    this.scheduleCommand(DPS_FAN, next === 1);
-    this.log.debug(`${this.accessory.displayName}:`, `setFanActivity() => ${next === 0 ? 'INACTIVE' : 'ACTIVE'}`);
+    if (next === 0) {
+      this.writeQueue.cancel(DPS_FAN_SPEED);
+    }
+    this.writeQueue.schedule(DPS_FAN, next === 1, SWITCH_WRITE_DEBOUNCE_MS);
+    this.log.debug(this.logPrefix, `setFanActivity() => ${next === 0 ? 'INACTIVE' : 'ACTIVE'}`);
   }
 
   getRotationSpeed() {
     const percent = stepToPercent(this.fanState.RotationSpeed);
-    this.log.debug(`${this.accessory.displayName}:`, `getRotationSpeed() => ${percent}% (step ${this.fanState.RotationSpeed}/${FAN_SPEED_MAX})`);
+    this.log.debug(this.logPrefix, `getRotationSpeed() => ${percent}% (step ${this.fanState.RotationSpeed}/${FAN_SPEED_MAX})`);
     return percent;
   }
 
   setRotationSpeed(value: CharacteristicValue) {
-    const percent = value as number;
-    // iOS Home drives on/off through the Active characteristic — ignore 0 to preserve the last step.
-    if (percent <= 0) {
-      this.log.debug(`${this.accessory.displayName}:`, 'setRotationSpeed(0%) ignored — Active handles on/off');
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
       return;
     }
-    const step = percentToStep(percent);
-    if (step === this.fanState.RotationSpeed) {
+    // iOS Home drives on/off through the Active characteristic — ignore 0 to preserve the last step.
+    if (value <= 0) {
+      this.log.debug(this.logPrefix, 'setRotationSpeed(0%) ignored — Active handles on/off');
+      return;
+    }
+    const step = percentToStep(value);
+    if (step === this.fanState.RotationSpeed && this.isDpsSynced(DPS_FAN_SPEED)) {
       return;
     }
     this.fanState.RotationSpeed = step;
     this.persistState();
-    this.scheduleCommand(DPS_FAN_SPEED, step);
-    this.log.debug(`${this.accessory.displayName}:`, `setRotationSpeed() => ${percent}% (step ${step}/${FAN_SPEED_MAX})`);
+    this.writeQueue.schedule(DPS_FAN_SPEED, step, SPEED_WRITE_DEBOUNCE_MS);
+    this.log.debug(this.logPrefix, `setRotationSpeed() => ${value}% (step ${step}/${FAN_SPEED_MAX})`);
   }
 
   getRotationDirection() {
-    this.log.debug(`${this.accessory.displayName}:`, `getRotationDirection() => ${this.fanState.RotationDirection === 0 ? 'CLOCKWISE' : 'COUNTER_CLOCKWISE'}`);
+    this.log.debug(this.logPrefix, `getRotationDirection() => ${this.fanState.RotationDirection === 0 ? 'CLOCKWISE' : 'COUNTER_CLOCKWISE'}`);
     return this.fanState.RotationDirection;
   }
 
   setRotationDirection(value: CharacteristicValue) {
     const next: 0 | 1 = value === this.Characteristic.RotationDirection.COUNTER_CLOCKWISE ? 1 : 0;
-    if (next === this.fanState.RotationDirection) {
+    if (next === this.fanState.RotationDirection && this.isDpsSynced(DPS_FAN_DIRECTION)) {
       return;
     }
     this.fanState.RotationDirection = next;
     this.persistState();
     const dpsValue: FanDirectionDps = next === 0 ? FAN_DIRECTION_FORWARD : FAN_DIRECTION_REVERSE;
-    this.scheduleCommand(DPS_FAN_DIRECTION, dpsValue);
-    this.log.debug(`${this.accessory.displayName}:`, `setRotationDirection() => ${dpsValue}`);
+    this.writeQueue.schedule(DPS_FAN_DIRECTION, dpsValue, SWITCH_WRITE_DEBOUNCE_MS);
+    this.log.debug(this.logPrefix, `setRotationDirection() => ${dpsValue}`);
   }
 
   getLightOn() {
-    this.log.debug(`${this.accessory.displayName}:`, `getLightOn() => ${this.lightState.On ? 'ON' : 'OFF'}`);
+    this.log.debug(this.logPrefix, `getLightOn() => ${this.lightState.On ? 'ON' : 'OFF'}`);
     return this.lightState.On;
   }
 
   setLightOn(value: CharacteristicValue) {
-    const next = value as boolean;
+    const next = Boolean(value);
+    if (next === this.lightState.On && this.isDpsSynced(DPS_LIGHT)) {
+      return;
+    }
     this.lightState.On = next;
     this.persistState();
-    this.scheduleCommand(DPS_LIGHT, next);
-    this.log.debug(`${this.accessory.displayName}:`, `setLightOn() => ${next ? 'ON' : 'OFF'}`);
+    this.writeQueue.schedule(DPS_LIGHT, next, SWITCH_WRITE_DEBOUNCE_MS);
+    this.log.debug(this.logPrefix, `setLightOn() => ${next ? 'ON' : 'OFF'}`);
   }
-
 }

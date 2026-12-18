@@ -71,6 +71,8 @@ export class TuyaConnection {
   // A visible "Disconnected" / "connect failed" line was logged: the next
   // "Connected!" is logged visibly too, so the recovery is never hidden.
   private offlineAnnounced = false;
+  private wrongKeyLogged = false;
+  private readonly prefix: string;
   private readonly random: () => number;
   private readonly now: () => number;
 
@@ -79,12 +81,17 @@ export class TuyaConnection {
     private readonly log: ConnectionLogger,
     private readonly options: ConnectionOptions,
   ) {
+    this.prefix = `${options.name}:`;
     this.random = options.random ?? Math.random;
     this.now = options.now ?? Date.now;
   }
 
   get isConnected(): boolean {
     return this.connected;
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
   }
 
   get reconnectAttempts(): number {
@@ -105,13 +112,18 @@ export class TuyaConnection {
       await this.device.connect();
     } catch (err) {
       // A wrong key is already reported by handleError().
-      if (!isWrongKeyError(err)) {
+      if (!this.disposed && !isWrongKeyError(err)) {
         this.offlineAnnounced ||= this.logNoisy(`connect failed -> ${errorMessage(err)}`, 'warn');
       }
     } finally {
       this.connecting = false;
     }
     if (this.disposed) {
+      // dispose() may have been called while the TCP handshake was in flight;
+      // close the freshly opened socket so tuyapi's ping interval does not leak.
+      if (this.device.isConnected()) {
+        this.device.disconnect();
+      }
       return;
     }
     this.syncState();
@@ -122,9 +134,13 @@ export class TuyaConnection {
 
   /** Wire to tuyapi's 'connected' event. */
   handleConnected() {
-    if (!this.disposed) {
-      this.markConnected();
+    if (this.disposed) {
+      if (this.device.isConnected()) {
+        this.device.disconnect();
+      }
+      return;
     }
+    this.markConnected();
   }
 
   /** Wire to tuyapi's 'disconnected' event. */
@@ -136,12 +152,18 @@ export class TuyaConnection {
 
   /** Wire to tuyapi's 'error' event. Never changes the state by itself. */
   handleError(error: unknown) {
+    if (this.disposed) {
+      return;
+    }
     if (isWrongKeyError(error)) {
-      this.log.error(
-        this.prefix,
-        'Wrong local key: the fan rejected the session handshake (HMAC mismatch). '
-        + 'Check the "key" field in the plugin config (it changes every time the fan is re-paired in the app).',
-      );
+      const message = 'Wrong local key: the fan rejected the session handshake (HMAC mismatch). '
+        + 'Check the "key" field in the plugin config (it changes every time the fan is re-paired in the app).';
+      if (!this.wrongKeyLogged) {
+        this.wrongKeyLogged = true;
+        this.log.error(this.prefix, message);
+      } else {
+        this.log.debug(this.prefix, message);
+      }
     } else if (isPacketDecodeError(error)) {
       this.log.debug(this.prefix, `Ignored malformed packet -> ${errorMessage(error)}`);
     } else if (this.connected) {
@@ -150,9 +172,7 @@ export class TuyaConnection {
       // Socket errors while (re)connecting repeat on every attempt.
       this.logNoisy(`Error -> ${errorMessage(error)}`, 'warn');
     }
-    if (!this.disposed) {
-      this.syncState();
-    }
+    this.syncState();
   }
 
   /** Stops reconnecting and closes the socket. Call on Homebridge shutdown. */
@@ -167,10 +187,6 @@ export class TuyaConnection {
     if (this.device.isConnected()) {
       this.device.disconnect();
     }
-  }
-
-  private get prefix() {
-    return `${this.options.name}:`;
   }
 
   /**
@@ -219,7 +235,7 @@ export class TuyaConnection {
     this.offlineSince = undefined;
     this.offlineWarned = false;
     this.offlineAnnounced = false;
-    this.options.onConnected?.();
+    this.wrongKeyLogged = false;
     // Don't reset the backoff yet — the device may RST in the next few ms.
     this.cancelStabilityTimer();
     this.stabilityTimer = setTimeout(() => {
@@ -229,6 +245,7 @@ export class TuyaConnection {
       }
       this.attempts = 0;
     }, STABLE_CONNECTION_MS);
+    this.options.onConnected?.();
   }
 
   private markDisconnected() {
@@ -272,7 +289,6 @@ export class TuyaConnection {
   }
 
   private formatDuration(ms: number): string {
-    const minutes = Math.round(ms / 60_000);
-    return minutes >= 1 ? `${minutes} min` : `${Math.round(ms / 1000)} s`;
+    return ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`;
   }
 }

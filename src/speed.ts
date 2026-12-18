@@ -4,7 +4,8 @@ export const FAN_SPEED_MAX = 6;
 /** HomeKit RotationSpeed minStep: one fan step expressed in percent (16.666…). */
 export const SPEED_STEP_PERCENT = 100 / FAN_SPEED_MAX;
 
-export const clampStep = (step: number): number => Math.min(FAN_SPEED_MAX, Math.max(FAN_SPEED_MIN, step));
+export const clampStep = (step: number): number =>
+  Number.isNaN(step) ? FAN_SPEED_MIN : Math.min(FAN_SPEED_MAX, Math.max(FAN_SPEED_MIN, Math.round(step)));
 
 /**
  * HomeKit percentage -> fan step (1-6).
